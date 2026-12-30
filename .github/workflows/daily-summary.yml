@@ -58,6 +58,7 @@ jobs:
       - name: Prepare cloud config
         env:
           EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
           HORIZON_SUBSCRIBERS: ${{ secrets.HORIZON_SUBSCRIBERS }}
           HORIZON_WEBHOOK_URL: ${{ secrets.HORIZON_WEBHOOK_URL }}
         run: |
