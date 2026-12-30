@@ -1,0 +1,146 @@
+name: Daily Horizon Summary
+
+# Fully cloud-hosted: GitHub Actions runs the whole pipeline on a schedule,
+# publishes the Jekyll post to GitHub Pages and (optionally) emails the digest.
+# No local client / WorkBuddy session needs to be online.
+on:
+  schedule:
+    # 23:30 UTC = 07:30 Asia/Shanghai. Off-the-hour to avoid the Actions
+    # top-of-hour queue, leaving headroom for the pipeline before 08:00.
+    - cron: '30 23 * * *'
+  workflow_dispatch:
+
+jobs:
+  daily-summary:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.26"
+
+      - name: Install dependencies
+        run: uv sync
+
+      # The four Chinese profiles (fashion / tech / gaming / entertainment)
+      # and the tuned config are local customisations, so they are not part of
+      # the upstream repository. Unpack the bundle that was uploaded alongside
+      # this workflow. Missing bundle is not fatal: the run falls back to the
+      # upstream default profiles instead of failing outright.
+      - name: Prepare custom profiles
+        run: |
+          python - <<'PY'
+          import os
+          import zipfile
+
+          bundle = 'horizon-cloud-profiles.zip'
+          if os.path.exists(bundle):
+              with zipfile.ZipFile(bundle) as z:
+                  z.extractall('.')
+              print(f'Unpacked {len(z.namelist())} custom profile/config files')
+          else:
+              print('No profile bundle found; using upstream default profiles')
+          PY
+
+      - name: Prepare cloud config
+        env:
+          EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
+          HORIZON_SUBSCRIBERS: ${{ secrets.HORIZON_SUBSCRIBERS }}
+          HORIZON_WEBHOOK_URL: ${{ secrets.HORIZON_WEBHOOK_URL }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          # Prefer the customised config shipped in the profile bundle;
+          # fall back to the upstream template when the bundle is absent.
+          cfg_path = ('data/config.cloud.json'
+                      if os.path.exists('data/config.cloud.json')
+                      else 'data/config.github.json')
+          cfg = json.load(open(cfg_path, encoding='utf-8'))
+          print(f'Using config template: {cfg_path}')
+
+          # Keep the same model/provider the local setup already uses, so the
+          # same DEEPSEEK_API_KEY secret works in both places.
+          cfg['ai']['provider'] = 'openai'
+          cfg['ai']['model'] = 'deepseek-chat'
+          cfg['ai']['base_url'] = 'https://api.deepseek.com/v1'
+          cfg['ai']['languages'] = ['zh']
+
+          cfg['webhook']['enabled'] = bool(os.getenv('HORIZON_WEBHOOK_URL'))
+          cfg.pop('email', None)
+
+          addr = os.getenv('EMAIL_ADDRESS', '').strip()
+          subs = os.getenv('HORIZON_SUBSCRIBERS', '').strip()
+          # EMAIL_PASSWORD is checked here only as a presence flag; the value
+          # is never written to disk or printed.
+          has_pwd = bool(os.getenv('EMAIL_PASSWORD', ''))
+          if addr and subs and has_pwd:
+              cfg['email'] = {
+                  'enabled': True,
+                  'smtp_server': 'smtp.qq.com',
+                  'smtp_port': 465,
+                  'imap_server': 'imap.qq.com',
+                  'imap_port': 993,
+                  'imap_enabled': False,
+                  'smtp_username': addr,
+                  'email_address': addr,
+                  'password_env': 'EMAIL_PASSWORD',
+                  'sender_name': 'Horizon Daily',
+              }
+              recipients = [s.strip() for s in subs.split(',') if s.strip()]
+              json.dump(recipients, open('data/subscribers.json', 'w', encoding='utf-8'))
+              print(f'Email delivery enabled for {len(recipients)} recipient(s)')
+          else:
+              print('Email delivery disabled: set EMAIL_ADDRESS, EMAIL_PASSWORD '
+                    'and HORIZON_SUBSCRIBERS secrets to enable it')
+
+          json.dump(cfg, open('data/config.json', 'w', encoding='utf-8'),
+                    ensure_ascii=False, indent=2)
+          PY
+
+      - name: Run Horizon
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          HORIZON_WEBHOOK_URL: ${{ secrets.HORIZON_WEBHOOK_URL }}
+        run: uv run horizon --hours 24
+
+      - name: Set current date as environment variable
+        run: echo "DATE=$(date +'%Y-%m-%d')" >> $GITHUB_ENV
+
+      - name: Prepare monthly language indexes
+        run: bash scripts/pages-language-index.sh --include-published
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./docs
+          keep_files: true
+          commit_message: "Daily Summary: ${{ env.DATE }}"
+          publish_branch: gh-pages
+          enable_jekyll: true
+
+      - name: Upload digest artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-summary-${{ env.DATE }}
+          path: |
+            data/summaries/*.md
+            docs/_posts/*.md
+          if-no-files-found: ignore
